@@ -1,0 +1,21 @@
+protocol: paper_protocol
+manifest: data/ss.json
+seed: 2025
+output: outputs/paper
+ss_width: 64 # Fig. 4
+dark_vessel: true
+speed_sigma: 1 # reimplementation, undisclosed
+speed_power: 2
+min_speed: 0.08
+centerline_sigma: 1.5
+epochs: 160 # §4.3
+batch: 10
+lr: 0.0001
+min_lr: 0.000001
+poly_power: 0.9
+momentum: 0 # undisclosed
+radius: 2 # eq. 4 and table 6
+lesion_aware: true
+focal_mode: soft_both # selected interpretation of eq. 7
+fusion: parallel
+augment: true

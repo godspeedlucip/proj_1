@@ -1,0 +1,13 @@
+protocol: paper_protocol
+manifest: data/ll.json
+seed: 2025
+output: outputs/paper
+ll_shape: [256, 256] # §3.1
+ll_width: 32 # §3.1
+sigma: 5
+main_peak_distance: 150 # interpreted on model grid
+lesion_peak_distance: 10 # interpreted on model grid
+peak_thresh: 0.2
+epochs: 100 # §4.3
+batch: 2
+lr: 0.01

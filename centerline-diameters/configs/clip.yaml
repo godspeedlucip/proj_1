@@ -1,0 +1,23 @@
+domain: clip
+protocol: proxy_protocol
+manifest: data/clip.json
+seed: 170
+shape: [512, 512] # paper §3.2
+landmarks: 33 # paper §2
+width: 18 # HRNet-18s base, §2
+blocks: 2 # implementation choice per branch and stage
+batch: 8 # supplement table 1
+steps: 500000 # supplement table 1
+lr: 0.001 # supplement table 1
+decay_epochs_before_end: [20, 10] # supplement table 1
+tmax: 3 # supplement table 1
+nmax: 10 # §3.2, per sign, exclusive
+gamma: 0.7
+sample_count: 127
+positive_threshold: 3
+negative_threshold: 7
+width_region: inside # §2 prose
+click_radius: 3 # implementation choice
+focal_gamma: 2 # implementation choice
+focal_weight: 1 # implementation choice
+output: outputs/clip

@@ -1,0 +1,34 @@
+protocol: proxy_protocol
+source: synthetic
+groups: 6
+seed: 2025
+threads: 3
+output: outputs/proxy
+dark_vessel: false
+speed_sigma: 1
+speed_power: 2
+min_speed: 0.08
+centerline_sigma: 1.5
+lesion_aware: true
+ll:
+  ll_shape: [128, 128]
+  ll_width: 8
+  main_peak_distance: 75
+  lesion_peak_distance: 5
+  peak_thresh: 0.2
+  sigma: 2.5
+  epochs: 145
+  batch: 2
+  lr: 0.004
+ss:
+  ss_width: 8
+  epochs: 20
+  batch: 4
+  lr: 0.06
+  min_lr: 0.008
+  poly_power: 0.9
+  momentum: 0.8
+  radius: 2
+  focal_mode: soft_both
+  fusion: parallel
+  augment: true

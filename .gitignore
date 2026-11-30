@@ -1,0 +1,15 @@
+/.local/
+**/outputs/
+**/results/
+**/checkpoints/
+**/data/
+**/__pycache__/
+**/.pytest_cache/
+**/*.egg-info/
+.venv/
+*.pt
+*.pth
+*.ckpt
+*.pdf
+*.zip
+.env

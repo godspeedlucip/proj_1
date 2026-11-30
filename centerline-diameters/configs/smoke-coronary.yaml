@@ -1,0 +1,18 @@
+domain: coronary
+protocol: proxy_protocol
+source: synthetic
+seed: 171
+groups: 5
+shape: [56, 80]
+landmarks: 33
+width: 8
+blocks: 1
+batch: 4
+steps: 80
+lr: 0.004
+decay_epochs_before_end: []
+tmax: 3
+eval_budget: 6
+threads: 3
+save_every: 40
+output: outputs/smoke-coronary
