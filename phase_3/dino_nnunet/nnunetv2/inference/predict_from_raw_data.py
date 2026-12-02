@@ -46,10 +46,12 @@ class nnUNetPredictor(object):
                  device: torch.device = torch.device('cuda'),
                  verbose: bool = False,
                  verbose_preprocessing: bool = False,
-                 allow_tqdm: bool = True):
+                 allow_tqdm: bool = True,
+                 sliding_window_fp32: bool = False):
         self.verbose = verbose
         self.verbose_preprocessing = verbose_preprocessing
         self.allow_tqdm = allow_tqdm
+        self.sliding_window_fp32 = sliding_window_fp32
 
         self.plans_manager, self.configuration_manager, self.list_of_parameters, self.network, self.dataset_json, \
         self.trainer_name, self.allowed_mirroring_axes, self.label_manager = None, None, None, None, None, None, None, None
@@ -82,11 +84,21 @@ class nnUNetPredictor(object):
             use_folds = [use_folds]
 
         parameters = []
+        self.phase3_checkpoint_config_digest = None
         for i, f in enumerate(use_folds):
             f = int(f) if f != 'all' else f
             checkpoint = torch.load(join(model_training_output_dir, f'fold_{f}', checkpoint_name),
                                     map_location=torch.device('cpu'), weights_only=False)
+            phase3 = plans.get("phase3", {})
+            if phase3.get("schema_version") == "phase3_nnunet_experiment_v2":
+                from nnunetv2.phase3.checkpointing import validate_v2_checkpoint_identity
+                from nnunetv2.phase3.config import resolve_config
+                validate_v2_checkpoint_identity(resolve_config(phase3["config"]), phase3, checkpoint)
             if i == 0:
+                state = checkpoint.get("phase3_state")
+                if isinstance(state, dict) and all(phase3.get(k) and state.get(k) == phase3[k]
+                                                   for k in ("config_digest", "data_digest", "stats_digest")):
+                    self.phase3_checkpoint_config_digest = state["config_digest"]
                 trainer_name = checkpoint['trainer_name']
                 configuration_name = checkpoint['init_args']['configuration']
                 inference_allowed_mirroring_axes = checkpoint['inference_allowed_mirroring_axes'] if \
@@ -603,6 +615,7 @@ class nnUNetPredictor(object):
                 q.put((torch.clone(d[s][None], memory_format=torch.contiguous_format).to(self.device), s))
             q.put('end')
 
+        predicted_logits = n_predictions = prediction = gaussian = workon = None
         try:
             empty_cache(self.device)
 
@@ -617,14 +630,14 @@ class nnUNetPredictor(object):
             # preallocate arrays
             if self.verbose:
                 print(f'preallocating results arrays on device {results_device}')
+            accumulation_dtype = torch.float32 if self.sliding_window_fp32 else torch.float16
             predicted_logits = torch.zeros((self.label_manager.num_segmentation_heads, *data.shape[1:]),
-                                           dtype=torch.half,
-                                           device=results_device)
-            n_predictions = torch.zeros(data.shape[1:], dtype=torch.half, device=results_device)
+                                           dtype=accumulation_dtype, device=results_device)
+            n_predictions = torch.zeros(data.shape[1:], dtype=accumulation_dtype, device=results_device)
 
             if self.use_gaussian:
                 gaussian = compute_gaussian(tuple(self.configuration_manager.patch_size), sigma_scale=1. / 8,
-                                            value_scaling_factor=10,
+                                            value_scaling_factor=10, dtype=accumulation_dtype,
                                             device=results_device)
             else:
                 gaussian = 1
@@ -678,7 +691,10 @@ class nnUNetPredictor(object):
         # If the device_type is 'mps' then it will complain that mps is not implemented, even if enabled=False
         # is set. Whyyyyyyy. (this is why we don't make use of enabled=False)
         # So autocast will only be active if we have a cuda device.
-        with torch.autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
+        precision_context = dummy_context()
+        if self.device.type == 'cuda' or (self.device.type == 'cpu' and self.sliding_window_fp32):
+            precision_context = torch.autocast(self.device.type, enabled=not self.sliding_window_fp32)
+        with precision_context:
             assert input_image.ndim == 4, 'input_image must be a 4D np.ndarray or torch.Tensor (c, x, y, z)'
 
             if self.verbose:

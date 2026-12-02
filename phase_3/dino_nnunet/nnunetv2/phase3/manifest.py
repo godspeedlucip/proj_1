@@ -2,7 +2,7 @@
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import numpy as np
 from .nifti_io import load_volume
@@ -26,25 +26,41 @@ def manifest_digest_matches(path, manifest, expected_digest):
             or relocation.get('original_manifest_digest') != expected_digest
             or relocation.get('relocated_manifest_digest') != json_digest(current)):
         return False
-    old_raw = relocation.get('old_raw_prefix')
-    new_raw = relocation.get('new_raw_prefix')
-    old_test = relocation.get('old_test_label_prefix')
-    new_test = relocation.get('new_test_label_prefix')
-    if not all(isinstance(x, str) and x.startswith('/') for x in
-               (old_raw, new_raw, old_test, new_test)):
+    def absolute_prefix(value):
+        if not isinstance(value, str):
+            return None
+        for cls in (PureWindowsPath, PurePosixPath):
+            path = cls(value)
+            if path.is_absolute() and ".." not in path.parts:
+                return path
+        return None
+
+    old_raw, new_raw, old_test, new_test = (absolute_prefix(relocation.get(key)) for key in
+        ('old_raw_prefix', 'new_raw_prefix', 'old_test_label_prefix', 'new_test_label_prefix'))
+    if any(prefix is None for prefix in (old_raw, new_raw, old_test, new_test)):
         return False
     original = json.loads(json.dumps(current))
     for case in original['cases']:
-        image, label = case['image'], case['label']
-        if not image.startswith(new_raw + '/imagesTr/') and not image.startswith(new_raw + '/imagesTs/'):
+        if not case['label']:
             return False
-        case['image'] = old_raw + image[len(new_raw):]
-        if label == new_test + '/' + case['case_id'] + '.nii.gz':
-            case['label'] = old_test + '/' + case['case_id'] + '_stent.nii.gz'
-        elif label.startswith(new_raw + '/labelsTr/'):
-            case['label'] = old_raw + label[len(new_raw):]
+        image, label = type(new_raw)(case['image']), type(new_raw)(case['label'])
+        try:
+            relative_image = image.relative_to(new_raw)
+        except ValueError:
+            return False
+        if not relative_image.parts or relative_image.parts[0] not in ('imagesTr', 'imagesTs'):
+            return False
+        case['image'] = str(old_raw.joinpath(*relative_image.parts))
+        if label == new_test / (case['case_id'] + '.nii.gz'):
+            case['label'] = str(old_test / (case['case_id'] + '_stent.nii.gz'))
         else:
-            return False
+            try:
+                relative_label = label.relative_to(new_raw)
+            except ValueError:
+                return False
+            if not relative_label.parts or relative_label.parts[0] != 'labelsTr':
+                return False
+            case['label'] = str(old_raw.joinpath(*relative_label.parts))
     return json_digest(original) == expected_digest
 
 

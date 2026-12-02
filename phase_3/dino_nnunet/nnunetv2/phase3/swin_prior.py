@@ -6,8 +6,8 @@ from torch import nn
 class SwinPriorEncoder(nn.Module):
     def __init__(self, *, execute_through, use_checkpoint=False):
         super().__init__()
-        if execute_through not in ('layers2','layers3'):
-            raise ValueError('execute_through must be layers2 or layers3')
+        if execute_through not in ('layers1', 'layers2', 'layers3'):
+            raise ValueError('execute_through must be layers1, layers2 or layers3')
         try:
             import monai
             from monai.networks.nets.swin_unetr import SwinTransformer

@@ -31,7 +31,8 @@ def test_three_distinct_validation_volumes_write_images_and_full_metrics(tmp_pat
         "case_count": 3, "group_count": 1,
         "mean": {"dice": 1.0, "iou": 1.0, "mse": 0.0, "mae": 0.0},
         "std": {"dice": 0.0, "iou": 0.0, "mse": 0.0, "mae": 0.0},
-        "groups": {"stent2": {"dice": 1.0, "iou": 1.0, "mse": 0.0, "mae": 0.0}},
+        "groups": {"stent2": {"dice": 1.0, "iou": 1.0, "mse": 0.0, "mae": 0.0,
+                              "valid_case_denominators": {"hd95_mm": 3}}},
         "per_case": [],
     }
     logger = Phase3TensorBoard(tmp_path, purge_step=1)
@@ -46,6 +47,7 @@ def test_three_distinct_validation_volumes_write_images_and_full_metrics(tmp_pat
     report = json.loads((tmp_path / "validation_metrics/epoch_0001.json").read_text())
     assert report["mean"]["mse"] == 0.0
     assert len(report["previews"]) == 3
+    assert report["groups"]["stent2"]["valid_case_denominators"]["hd95_mm"] == 3
 
     events = EventAccumulator(str(tmp_path / "tensorboard"))
     events.Reload()

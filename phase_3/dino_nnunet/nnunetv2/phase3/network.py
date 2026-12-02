@@ -8,10 +8,10 @@ from contextlib import nullcontext
 
 from nnunetv2.utilities.get_network_from_plans import get_network_from_plans
 
-from .config import Phase3Config, resolve_config
+from .config import SCHEMA_V2, Phase3Config, resolve_config
 from .initialization import named_rng
-from .planning import validate_phase3_plans
-from .fusion import BottleneckFusion, DecoderGuidedFusion
+from .planning import quarter_skip_stage, validate_phase3_plans
+from .fusion import BottleneckFusion, DecoderGuidedFusion, QuarterSkipFusion
 from .swin_prior import SwinPriorEncoder
 from .tubular import TubularEnhancement
 
@@ -35,7 +35,21 @@ class Phase3Network(nn.Module):
         self.bottleneck = None
         self.skip_fusions = nn.ModuleDict()
         self.tubular = None
-        if config.swin.enabled:
+        if config.schema_version == SCHEMA_V2:
+            if config.prior_kind == "3dino":
+                from .dino_prior import DinoPriorEncoder
+
+                self.prior = DinoPriorEncoder(config.seed)
+            elif config.prior_kind == "swin":
+                with named_rng(config.seed, "prior"):
+                    self.prior = SwinPriorEncoder(execute_through="layers1")
+                self.prior.requires_grad_(False).eval()
+            if self.prior is not None:
+                level, channels = quarter_skip_stage(configuration_manager.network_arch_init_kwargs)
+                with named_rng(config.seed, f"fusion.scale{level}.quarter"):
+                    self.skip_fusions[str(level)] = QuarterSkipFusion(
+                        channels, config.prior.channels, config.fusion.mode)
+        elif config.swin.enabled:
             with named_rng(config.seed, "prior"):
                 self.prior = SwinPriorEncoder(execute_through=config.swin.execute_through)
             self.prior.requires_grad_(False).eval()
@@ -56,7 +70,7 @@ class Phase3Network(nn.Module):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if self.prior is not None:
+        if self.prior is not None and self.config.prior_kind == "swin":
             self.prior.eval()
         return self
 
@@ -69,10 +83,13 @@ class Phase3Network(nn.Module):
         if self.prior is None:
             return {}
         if not torch.isfinite(data[:, 1:2]).all():
-            raise ValueError("Swin input must be finite")
+            raise ValueError("Prior intensity view must be finite")
         needs_grad = data.requires_grad or any(p.requires_grad for p in self.prior.parameters())
         with nullcontext() if needs_grad else torch.no_grad():
-            return self.prior(data[:, 1:2])
+            features = self.prior(data[:, 1:2])
+        if self.config.schema_version == SCHEMA_V2 and self.config.prior_kind == "swin":
+            return {4: features[1]}
+        return features
 
     def _postprocess_final(self, logits: Tensor) -> Tensor:
         return self.tubular(logits) if self.tubular is not None else logits
@@ -86,7 +103,18 @@ class Phase3Network(nn.Module):
             level = 3 - stage_index
             skip = skips[-(stage_index + 2)]
             if str(level) in self.skip_fusions:
-                skip = self.skip_fusions[str(level)](skip, prior[level - 1], up)
+                module = self.skip_fusions[str(level)]
+                if self.config.schema_version == SCHEMA_V2:
+                    external = prior[4]
+                    # The official adapter can keep FP32 while the CNN uses AMP.
+                    if torch.is_autocast_enabled() or (skip.device.type == "cpu" and torch.is_autocast_cpu_enabled()):
+                        external = external.to(dtype=skip.dtype)
+                    try:
+                        skip = module(skip, external)
+                    except ValueError as exc:
+                        raise ValueError(f"Phase 3 plans stride-4 skip stage {level}: {exc}") from exc
+                else:
+                    skip = module(skip, prior[level - 1], up)
             current = torch.cat((up, skip), dim=1)
             current = stage(current)
             if self.decoder.deep_supervision:

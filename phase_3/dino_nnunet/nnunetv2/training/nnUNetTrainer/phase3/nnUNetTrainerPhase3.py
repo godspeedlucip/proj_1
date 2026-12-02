@@ -11,10 +11,10 @@ import numpy as np
 import torch
 from torch import distributed as dist
 
-from nnunetv2.phase3.config import resolve_config
+from nnunetv2.phase3.config import SCHEMA_V2, resolve_config
 from nnunetv2.phase3.checkpointing import (atomic_save_checkpoint, build_phase3_checkpoint,
                                           evaluate_validation_group_dice, restore_phase3_state)
-from nnunetv2.phase3.initialization import restore_rng_state
+from nnunetv2.phase3.initialization import capture_rng_state, restore_rng_state, seed_rng
 from nnunetv2.phase3.losses import Phase3CompositeLoss
 from nnunetv2.phase3.network import build_phase3_network
 from nnunetv2.phase3.planning import validate_phase3_plans
@@ -121,7 +121,7 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
         torch.backends.cudnn.benchmark = False
         if not self.was_initialized:
             self.initialize()
-        if (self.config.swin.enabled and self.config.swin.init == "ssl"
+        if (self.config.prior_init == "ssl"
                 and not self.continue_training and not self._restore_mode):
             self.prior_load_report = initialize_prior(self.network, prior_artifact_from_context())
         super().on_train_start()
@@ -131,6 +131,8 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
             self.dataloader_val.load_state_dict(state["val_loader_state"])
             restore_rng_state(state["rng"])
             self._pending_phase3_state = None
+        elif self.config.schema_version == SCHEMA_V2:
+            seed_rng(self.config.seed, "phase3.forward")
         if self._phase3_tensorboard is None:
             self._phase3_tensorboard = Phase3TensorBoard(
                 Path(self.output_folder), purge_step=self.global_step + 1)
@@ -192,7 +194,10 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
             path = Path(filename_or_checkpoint)
             if not path.is_file():
                 raise FileNotFoundError(path)
-            payload = torch.load(path, map_location=self.device, weights_only=False)
+            # Keep the serialized ViT/optimizer tensors on host RAM during restore;
+            # loading them directly onto CUDA briefly doubles checkpoint residency.
+            location = "cpu" if self.config.schema_version == SCHEMA_V2 else self.device
+            payload = torch.load(path, map_location=location, weights_only=False)
         elif isinstance(filename_or_checkpoint, dict):
             payload = filename_or_checkpoint
         else:
@@ -225,6 +230,17 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
                   if isinstance(target, list) else target.to(self.device, non_blocking=True))
         parameters = [part for part in self.network.parameters() if part.requires_grad]
         amp_overflow_retries = 0
+        retry_state = None
+        if self.grad_scaler is not None and self.config.prior_kind == "3dino":
+            stats = []
+            for module in self.network.prior.adapter.modules():
+                if isinstance(module, (torch.nn.BatchNorm3d, torch.nn.SyncBatchNorm)) and module.training:
+                    stats.extend((buffer, buffer.detach().clone())
+                                 for buffer in (module.running_mean, module.running_var,
+                                                module.num_batches_tracked) if buffer is not None)
+            retry_state = (capture_rng_state(), stats)
+            if self.device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(self.device)
         while True:
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", enabled=True) if self.device.type == "cuda" else nullcontext():
@@ -251,6 +267,12 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
                 scale_after = self.grad_scaler.get_scale()
                 if not 0 < scale_after < scale_before:
                     raise ValueError("Phase 3 AMP overflow did not reduce the gradient scale")
+                if retry_state is not None:
+                    rng, stats = retry_state
+                    with torch.no_grad():
+                        for buffer, saved in stats:
+                            buffer.copy_(saved)
+                    restore_rng_state(rng)
                 amp_overflow_retries += 1
                 self.print_to_log_file("phase3_amp_overflow " + json.dumps({
                     "global_step": self.global_step + 1,
@@ -276,6 +298,7 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
         self.global_step += 1
         telemetry = self.network.fusion_telemetry()
         peak_memory = torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else 0
+        peak_reserved = torch.cuda.max_memory_reserved(self.device) if self.device.type == "cuda" else 0
         diagnostics = {"global_step": self.global_step, "keys": list(batch.get("keys", ())),
                        "fusion": telemetry, "valid_rays": (breakdown.valid_rays.detach().cpu().tolist()
                                                                 if breakdown.valid_rays is not None else None),
@@ -284,6 +307,7 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
                        "amp_overflow_retries": amp_overflow_retries,
                        "amp_scale": self.grad_scaler.get_scale() if self.grad_scaler is not None else None,
                        "peak_memory_bytes": peak_memory,
+                       "peak_reserved_bytes": peak_reserved,
                        "seconds": time.perf_counter() - start}
         self.print_to_log_file("phase3_step " + json.dumps(diagnostics),
                                also_print_to_console=False)

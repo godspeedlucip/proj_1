@@ -32,7 +32,9 @@ class Prediction:
 
 
 def predict_volume(network, volume: VolumeCase, *, plans: dict, config: Phase3Config,
-                   stats: PriorStats, device) -> Prediction:
+                   stats: PriorStats, device, precision: str = "native") -> Prediction:
+    if precision not in ("native", "fp32"):
+        raise ValueError("Prediction precision must be native or fp32")
     validate_phase3_plans(plans)
     if plans["phase3"]["config_digest"] != config_digest(config):
         raise ValueError("Prediction configuration differs from model plans")
@@ -55,13 +57,20 @@ def predict_volume(network, volume: VolumeCase, *, plans: dict, config: Phase3Co
         manager, configuration, dataset_json)
     previous_training = network.training
     previous_ds = network.decoder.deep_supervision
+    fp32 = precision == "fp32"
+    cudnn = torch.backends.cudnn
+    matmul = torch.backends.cuda.matmul
+    previous_cuda_settings = (cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32)
     try:
         network.eval()
         network.set_deep_supervision(False)
         predictor = nnUNetPredictor(tile_step_size=config.inference.tile_step_size,
                                     use_gaussian=config.inference.use_gaussian,
                                     use_mirroring=False, device=device, verbose=False,
-                                    allow_tqdm=False)
+                                    allow_tqdm=False, perform_everything_on_device=not fp32,
+                                    sliding_window_fp32=fp32)
+        if fp32 and device.type == "cuda":
+            cudnn.benchmark = cudnn.allow_tf32 = matmul.allow_tf32 = False
         predictor.manual_initialization(network, manager, configuration, None, dataset_json,
                                         "nnUNetTrainerPhase3", ())
         logits = predictor.predict_sliding_window_return_logits(
@@ -73,13 +82,15 @@ def predict_volume(network, volume: VolumeCase, *, plans: dict, config: Phase3Co
             logits, manager, configuration, predictor.label_manager, properties,
             return_probabilities=True, num_threads_torch=min(2, torch.get_num_threads()))
     finally:
+        if fp32 and device.type == "cuda":
+            cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32 = previous_cuda_settings
         network.set_deep_supervision(previous_ds)
         network.train(previous_training)
     foreground = np.ascontiguousarray(probabilities[1], dtype=np.float32)
     if foreground.shape != volume.image_raw.shape:
         raise ValueError("Native prediction failed to restore original shape")
     mask = (foreground > config.inference.threshold).astype(np.uint8)
-    telemetry = {"seconds": time.perf_counter() - start, "device": str(device),
+    telemetry = {"seconds": time.perf_counter() - start, "device": str(device), "precision": precision,
                  "tile_step_size": config.inference.tile_step_size,
                  "use_gaussian": config.inference.use_gaussian, "use_mirroring": False,
                  "original_shape_dhw": list(volume.image_raw.shape),

@@ -10,7 +10,7 @@ import tempfile
 import numpy as np
 import torch
 
-from .config import config_digest
+from .config import SCHEMA_V2, config_digest
 from .evaluation import aggregate_group_metrics, compute_case_metrics
 from .inference import predict_volume
 from .initialization import capture_rng_state, restore_rng_state
@@ -20,6 +20,27 @@ from .training_support import load_prepared_for_trainer
 
 
 CHECKPOINT_SCHEMA = "phase3_checkpoint_v1"
+CHECKPOINT_SCHEMA_V2 = "phase3_checkpoint_v2"
+
+
+def _v2_identity(config):
+    return dict(prior_kind=config.prior_kind, prior_init=config.prior_init,
+                prior_feature=config.prior.feature, prior_revision=config.prior.code_revision,
+                sampling=config.prior.sampling, fusion_mode=config.fusion.mode,
+                fusion_target_stride=config.fusion.target_stride)
+
+
+def validate_v2_checkpoint_identity(config, phase3: dict, payload: dict) -> None:
+    if config.schema_version != SCHEMA_V2:
+        return
+    state = payload.get("phase3_state")
+    if not isinstance(state, dict) or state.get("schema_version") != CHECKPOINT_SCHEMA_V2:
+        raise ValueError("Missing or unsupported v2 Phase 3 checkpoint state")
+    if state.get("prior_fusion_identity") != _v2_identity(config):
+        raise ValueError("Phase 3 checkpoint prior/fusion identity mismatch")
+    for field in ("config_digest", "data_digest", "stats_digest"):
+        if state.get(field) != phase3[field]:
+            raise ValueError(f"Phase 3 checkpoint {field} mismatch")
 
 
 def resolve_saved_log_path(saved_path: Path, output_folder: Path, minimum_bytes: int) -> Path:
@@ -124,6 +145,8 @@ def build_phase3_checkpoint(trainer) -> dict:
                               else trainer.prior_load_report),
         "log_file": str(log_path), "log_bytes": log_path.stat().st_size,
     }
+    if trainer.config.schema_version == SCHEMA_V2:
+        state.update(schema_version=CHECKPOINT_SCHEMA_V2, prior_fusion_identity=_v2_identity(trainer.config))
     return {
         "network_weights": trainer.network.state_dict(),
         "optimizer_state": trainer.optimizer.state_dict(),
@@ -140,9 +163,11 @@ def build_phase3_checkpoint(trainer) -> dict:
 
 def restore_phase3_state(trainer, payload: dict) -> None:
     state = payload.get("phase3_state")
-    if not isinstance(state, dict) or state.get("schema_version") != CHECKPOINT_SCHEMA:
-        raise ValueError("Missing or unsupported Phase 3 checkpoint state")
     phase3 = trainer.plans_manager.plans["phase3"]
+    if trainer.config.schema_version == SCHEMA_V2:
+        validate_v2_checkpoint_identity(trainer.config, phase3, payload)
+    elif not isinstance(state, dict) or state.get("schema_version") != CHECKPOINT_SCHEMA:
+        raise ValueError("Missing or unsupported Phase 3 checkpoint state")
     expected = {
         "config_digest": phase3["config_digest"],
         "plans_name": trainer.plans_manager.plans["plans_name"],

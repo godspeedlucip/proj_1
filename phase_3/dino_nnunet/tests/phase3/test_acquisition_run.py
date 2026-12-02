@@ -9,6 +9,7 @@ import pytest
 
 
 def test_exclusive_run_lock_blocks_duplicate_launch_and_releases(tmp_path):
+    pytest.importorskip("fcntl", reason="POSIX file lock test")
     from nnunetv2.phase3.acquisition_run import exclusive_lock
     with exclusive_lock(tmp_path/'worker.lock'):
         with pytest.raises(RuntimeError, match='already running'):
@@ -45,6 +46,7 @@ def test_pair_metrics_matches_case_ids_and_keeps_stent_groups():
 
 
 def test_stage_holds_worker_lock_after_worker_is_killed(tmp_path):
+    pytest.importorskip("fcntl", reason="POSIX file lock test")
     from nnunetv2.phase3.acquisition_run import exclusive_lock
     source = Path(__file__).resolve().parents[2]
     code = """
@@ -125,3 +127,19 @@ def test_control_audit_rejects_drift_before_execution(tmp_path, damage):
     if damage=='angle':
         info['arms']['a60_n3']['span_deg']=45;(tmp_path/'run.json').write_text(json.dumps(info))
     with pytest.raises(ValueError):verify_controls(tmp_path,'a60_n3',validate_dataset=False)
+
+
+def test_cached_metric_identity_accepts_and_checks_extended_evaluation_provenance():
+    from nnunetv2.phase3.acquisition_run import check_result_identity
+
+    identity = dict(checkpoint_sha256="best", source_fold=0, split_digest="split", split_name="test")
+    added = dict(manifest_digest="manifest", stats_digest="stats", case_groups={"a": "source"},
+                 projection_sources={"a": "ideal_mask"}, precision="native")
+    prediction = dict(identity, **added, checkpoint_path="fold_0/checkpoint_best.pth")
+    summary = dict(case_count=1, provenance=dict(identity, **added, checkpoint_name="checkpoint_best.pth"))
+    cases = [{"case_id": "a", "group_id": "source"}]
+    kwargs = dict(expected_checkpoint="best", expected_cases={"a": "source"}, split_name="test")
+    assert check_result_identity(prediction, summary, cases, **kwargs)
+    summary["provenance"]["stats_digest"] = "wrong"
+    with pytest.raises(ValueError, match="Cached results"):
+        check_result_identity(prediction, summary, cases, **kwargs)

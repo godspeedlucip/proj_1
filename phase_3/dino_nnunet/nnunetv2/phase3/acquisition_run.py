@@ -5,7 +5,6 @@ import argparse
 from contextlib import contextmanager
 import csv
 from dataclasses import asdict
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -26,6 +25,8 @@ METRICS = ['dice', 'iou', 'precision', 'recall', 'false_positive_mm3', 'skeleton
 
 @contextmanager
 def exclusive_lock(path):
+    import fcntl
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+') as stream:
@@ -58,8 +59,16 @@ def training_mode(fold):
 
 def check_result_identity(prediction, summary, rows, *, expected_checkpoint, expected_cases, split_name):
     identity={key:prediction.get(key) for key in ('checkpoint_sha256','split_digest','source_fold','split_name')}
+    provenance = summary.get('provenance')
+    optional_keys = ('manifest_digest', 'projection_sources', 'stats_digest', 'precision',
+                     'config', 'config_digest', 'checkpoint_config_digest', 'target_semantics',
+                     'case_groups', 'image_sha256', 'label_sha256')
     if (identity['checkpoint_sha256']!=expected_checkpoint or identity['split_name']!=split_name
-            or identity['source_fold']!=0 or summary.get('provenance')!=identity
+            or identity['source_fold']!=0 or not isinstance(provenance, dict)
+            or any(provenance.get(key) != value for key, value in identity.items())
+            or any(key in provenance and provenance[key] != prediction.get(key) for key in optional_keys)
+            or ('checkpoint_name' in provenance and
+                provenance['checkpoint_name'] != Path(prediction.get('checkpoint_path') or '').name)
             or prediction.get('case_groups')!=expected_cases
             or len(rows)!=len(expected_cases) or summary.get('case_count')!=len(expected_cases)
             or {r['case_id']:r['group_id'] for r in rows}!=expected_cases):
@@ -367,6 +376,7 @@ def worker(root, name, gpu, stop_after='complete'):
             # Existing externally started builders use the same lock.
             with (arm/'build.lock').open('a+') as build_lock:
                 _state(arm, 'waiting_for_data_builder', state='waiting', physical_gpu=gpu)
+                import fcntl
                 fcntl.flock(build_lock, fcntl.LOCK_EX)
                 if not (arm/'raw/audit.json').is_file():
                     _wait_for_free_gpu(arm, gpu)

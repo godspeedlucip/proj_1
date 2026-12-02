@@ -60,3 +60,35 @@ class DecoderGuidedFusion(_Fusion):
     def forward(self, feature, prior, up):
         check_same_grid(up, feature)
         return self._forward(feature, prior, up if self.decoder_conditioning else torch.zeros_like(up))
+
+
+class QuarterSkipFusion(nn.Module):
+    """Calibrated residual (DINO-3DRA eq. 2) or direct concat ablation."""
+
+    def __init__(self, cnn_channels: int, prior_channels: int, mode: str):
+        super().__init__()
+        if mode not in ("dino3dra_eq2", "concat"):
+            raise ValueError(f"Unsupported quarter fusion: {mode}")
+        self.cnn_channels = cnn_channels
+        self.prior_channels = prior_channels
+        self.mode = mode
+        self.mix = nn.Conv3d(cnn_channels + prior_channels, cnn_channels, 1, bias=False)
+        self.gn_out = nn.GroupNorm(1, cnn_channels)
+        self.gn_ext = nn.GroupNorm(1, prior_channels) if mode == "dino3dra_eq2" else None
+        self.telemetry = {}
+
+    def forward(self, skip: torch.Tensor, external: torch.Tensor) -> torch.Tensor:
+        if (skip.ndim != 5 or external.ndim != 5
+                or skip.shape[0] != external.shape[0] or skip.shape[2:] != external.shape[2:]
+                or skip.dtype != external.dtype or skip.device != external.device
+                or (skip.shape[1], external.shape[1]) != (self.cnn_channels, self.prior_channels)):
+            raise ValueError(f"Quarter fusion grid/dtype/device/channel mismatch: {skip.shape} and {external.shape}")
+        features = self.gn_ext(external) if self.gn_ext is not None else external
+        mixed = torch.nn.functional.gelu(self.gn_out(self.mix(torch.cat((skip, features), dim=1))))
+        if self.training:
+            with torch.no_grad():
+                skip_norm = float(skip.detach().float().norm())
+                residual_norm = float(mixed.detach().float().norm())
+                self.telemetry = {"skip_norm": skip_norm, "residual_norm": residual_norm,
+                                  "residual_ratio": residual_norm / (skip_norm + 1e-8)}
+        return skip + mixed if self.gn_ext is not None else mixed

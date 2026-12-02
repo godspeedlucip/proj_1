@@ -29,7 +29,8 @@ from .runtime import verify_runtime
 
 PRESET_NAMES = ("baseline", "swin", "tubular", "projection", "swin_tubular",
                 "swin_projection", "tubular_projection", "full", "full_gdl", "random_prior",
-                "h00", "h01", "h10", "h11", "no_ds", "smoke")
+                "h00", "h01", "h10", "h11", "no_ds", "smoke",
+                "dino", "dino_full_gdl", "dino_random_full_gdl")
 PRESET_DIR = Path(__file__).resolve().parents[2] / "configs" / "phase3"
 
 
@@ -91,10 +92,10 @@ def _predict_command(args) -> int:
         image, meta = read_nifti(args.image)
         volume = VolumeCase(case_id, "external", image, None, meta)
         prediction = predict_volume(predictor.network, volume, plans=plans, config=config,
-                                    stats=stats, device=device)
+                                    stats=stats, device=device, precision=args.precision)
         probability_path, mask_path = write_prediction(prediction, case_id=case_id, output=output)
         record = {
-            "schema_version": "phase3_predictions_v1", "mode": "external",
+            "schema_version": "phase3_predictions_v1", "mode": "external", "precision": args.precision,
             "case_id": case_id,
             "input_image": str(Path(args.image).resolve()),
             "input_sha256": file_sha256(args.image),
@@ -122,10 +123,15 @@ def _predict_command(args) -> int:
         raise ValueError("Experimental prediction data differs from model fold")
     cases = select_cases(manifest, split, args.split_name)
     record = {
-        "schema_version": "phase3_predictions_v1", "mode": "experimental",
+        "schema_version": "phase3_predictions_v1", "mode": "experimental", "precision": args.precision,
         "source_fold": args.source_fold, "split_name": args.split_name,
         "split_digest": json_digest(split.to_dict()),
         "manifest_digest": json_digest(manifest.to_dict()),
+        "stats_digest": plans["phase3"]["stats_digest"],
+        "config": config.to_dict(),
+        "config_digest": plans["phase3"]["config_digest"],
+        "checkpoint_config_digest": predictor.phase3_checkpoint_config_digest,
+        "target_semantics": plans["phase3"].get("target_semantics", "stent_struts"),
         "case_groups": {case.case_id: case.group_id for case in cases},
         "projection_sources": {case.case_id: case.projection_source for case in cases},
         "image_sha256": {case.case_id: file_sha256(case.image) for case in cases},
@@ -137,7 +143,7 @@ def _predict_command(args) -> int:
     for case in cases:
         volume = load_volume(case, require_label=False)
         prediction = predict_volume(predictor.network, volume, plans=plans, config=config,
-                                    stats=stats, device=device)
+                                    stats=stats, device=device, precision=args.precision)
         probability_path, mask_path = write_prediction(prediction, case_id=case.case_id, output=output)
         record["outputs"][case.case_id] = {
             "probability_path": str(probability_path), "mask_path": str(mask_path),
@@ -164,10 +170,17 @@ def _evaluate_command(args) -> int:
         mask, _ = read_nifti(paths["mask_path"])
         truth, _ = read_nifti(case.label)
         rows.append(compute_case_metrics(Prediction(probability, mask, meta, {}), truth,
-                                         case_id=case.case_id, group_id=case.group_id))
+                                         case_id=case.case_id, group_id=case.group_id,
+                                         skeleton_tolerance_mm=args.skeleton_tolerance_mm))
     summary = aggregate_group_metrics(rows)
     summary["provenance"] = {key: record[key] for key in
-                             ("checkpoint_sha256", "source_fold", "split_digest", "split_name")}
+                             ("checkpoint_sha256", "source_fold", "split_digest", "split_name",
+                              "manifest_digest", "projection_sources")}
+    summary["provenance"]["checkpoint_name"] = Path(record["checkpoint_path"]).name
+    for key in ("stats_digest", "precision", "config", "config_digest", "checkpoint_config_digest",
+                "target_semantics", "case_groups", "image_sha256", "label_sha256"):
+        if key in record:
+            summary["provenance"][key] = record[key]
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     with (output / "metrics_per_case.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -193,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--splits", required=True)
     validate.add_argument("--run-kind", choices=("smoke", "formal"), default="formal")
     prior = commands.add_parser("prepare-prior")
+    prior.add_argument("--kind", choices=("swin", "3dino"), default="swin")
+    prior.add_argument("--revision", default="main", help="Hugging Face weight revision (3DINO only)")
     source = prior.add_mutually_exclusive_group(required=True)
     source.add_argument("--weights")
     source.add_argument("--download-official", action="store_true")
@@ -223,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     predict.add_argument("--source-fold", type=int)
     predict.add_argument("--split-name", choices=("train", "validation", "test"))
     predict.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    predict.add_argument("--precision", choices=("native", "fp32"), default="native",
+                         help="Use FP32 inference and sliding-window accumulation for explicit replay checks")
     predict.add_argument("--output", required=True)
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("--predictions", required=True)
@@ -230,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
     evaluate.add_argument("--splits", required=True)
     evaluate.add_argument("--source-fold", type=int, required=True)
     evaluate.add_argument("--split-name", choices=("validation", "test"), required=True)
+    evaluate.add_argument("--skeleton-tolerance-mm", type=float,
+                          help="Use the cohort's pre-registered skeleton tolerance in mm")
     evaluate.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     verify_runtime(Path(__file__).resolve().parents[2],
@@ -247,10 +266,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "prepare-prior":
         artifact = Path(args.output).resolve()
+        if args.kind == "3dino" and args.download_official:
+            raise ValueError("3DINO requires --weights pointing to a locally authorized download")
         weights = obtain_prior_weights(weights=args.weights,
                                        download_official=args.download_official,
                                        output=artifact.parent)
-        print(prepare_prior_artifact(weights, artifact))
+        print(prepare_prior_artifact(weights, artifact, kind=args.kind, revision=args.revision))
         return 0
     if args.command == "prepare":
         config = _load_config(args.config, args.seed)

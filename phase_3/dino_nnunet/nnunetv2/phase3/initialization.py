@@ -32,14 +32,18 @@ def restore_rng_state(state: dict) -> None:
         torch.cuda.set_rng_state_all([part.cpu() for part in state["cuda"]])
 
 
+def seed_rng(root_seed: int, scope: str) -> None:
+    seed = seed_for(root_seed, scope)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
 @contextmanager
 def named_rng(root_seed: int, scope: str):
     state = capture_rng_state()
-    seed = seed_for(root_seed, scope)
     try:
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        seed_rng(root_seed, scope)
         yield
     finally:
         restore_rng_state(state)

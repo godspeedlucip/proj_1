@@ -9,6 +9,11 @@ import urllib.request
 
 import torch
 
+from .config import DINO_COMMIT
+
+DINO_REPOSITORY = "AICONSlab/3DINO-ViT"
+DINO_MAPPING = "3dino_teacher_backbone_v1"
+
 OFFICIAL_URL = 'https://github.com/Project-MONAI/MONAI-extra-test-data/releases/download/0.8.1/model_swinvit.pt'
 
 
@@ -32,7 +37,14 @@ class LoadReport:
     loaded_parameter_fraction: float
     mapping_version: str = 'monai_ssl_swin_v1'
 
-    def to_dict(self): return asdict(self)
+    kind: str = "swin"
+    source: dict | None = None
+
+    def to_dict(self):
+        result = asdict(self)
+        if self.kind == "swin":
+            del result["kind"], result["source"]
+        return result
 
 
 def obtain_prior_weights(*, weights, download_official, output):
@@ -110,7 +122,52 @@ def load_ssl_weights(encoder, path, *, expected_sha256=None):
     return LoadReport(digest, mapping, sorted(mapped), [], [], sorted(discarded), whitelist, 1.0)
 
 
-def prepare_prior_artifact(weights: Path, output: Path) -> Path:
+def _validate_dino_weights(vit, weights, sha256, source):
+    if file_sha256(weights) != sha256:
+        raise ValueError("3DINO SSL SHA-256 mismatch")
+    payload = torch.load(weights, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        raise ValueError("3DINO weights must be a state dictionary")
+    container = "teacher" if "teacher" in payload else "flat"
+    state = payload["teacher"] if container == "teacher" else payload
+    if not isinstance(state, dict):
+        raise ValueError("3DINO teacher must be a state dictionary")
+    target = vit.state_dict()
+    mapped, mapping, discarded, unexpected = {}, [], [], []
+    seen = set()
+    for name, tensor in state.items():
+        if not isinstance(name, str):
+            raise ValueError("3DINO tensor keys must be strings")
+        key = name.removeprefix("module.").removeprefix("backbone.")
+        if key in seen:
+            raise ValueError(f"3DINO SSL mapping collision: {key}")
+        seen.add(key)
+        if key.startswith(("dino_head.", "ibot_head.")):
+            discarded.append(name)
+            continue
+        if key not in target:
+            unexpected.append(name)
+            continue
+        if not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided or tensor.shape != target[key].shape:
+            raise ValueError(f"3DINO SSL shape or tensor layout mismatch: {name}")
+        if tensor.is_floating_point() != target[key].is_floating_point() or tensor.is_complex():
+            raise ValueError(f"3DINO SSL tensor type mismatch: {name}")
+        # Validate after conversion too, to detect overflow before any copy.
+        tensor = tensor.to(dtype=target[key].dtype)
+        if not torch.isfinite(tensor).all():
+            raise ValueError(f"Nonfinite 3DINO SSL tensor: {name}")
+        mapped[key] = tensor
+        mapping.append({"source": name, "target": key, "shape": list(tensor.shape)})
+    missing = sorted(set(target) - set(mapped))
+    if missing or unexpected:
+        raise ValueError(f"Incomplete 3DINO SSL match: missing={missing}, unexpected={unexpected}")
+    report = LoadReport(sha256, mapping, sorted(mapped), [], [], sorted(discarded), [], 1.0,
+                        DINO_MAPPING, "3dino", dict(source, container=container, bytes=weights.stat().st_size))
+    return mapped, report
+
+
+def prepare_prior_artifact(weights: Path, output: Path, *, kind: str = "swin",
+                           revision: str = "main") -> Path:
     """Record an independently verifiable SSL file without copying fold statistics."""
     weights = Path(weights).resolve()
     if not weights.is_file():
@@ -122,18 +179,58 @@ def prepare_prior_artifact(weights: Path, output: Path) -> Path:
     payload = {"schema_version": "phase3_prior_artifact_v1", "weights": str(weights),
                "sha256": file_sha256(weights), "bytes": weights.stat().st_size,
                "prepared_at": datetime.now(timezone.utc).isoformat()}
-    output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if kind == "3dino":
+        from .dino_prior import _construct_vit
+        from .initialization import named_rng
+
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", revision):
+            raise ValueError("Invalid 3DINO weights revision")
+        source = {"repository": DINO_REPOSITORY, "revision": revision, "code_commit": DINO_COMMIT,
+                  "architecture": "vit_large_3d"}
+        with named_rng(0, "prior.audit"):
+            vit = _construct_vit()
+        _, report = _validate_dino_weights(vit, weights, payload["sha256"], source)
+        payload.update(schema_version="phase3_prior_artifact_v2", kind=kind, source=source,
+                       audit=report.to_dict())
+    elif kind != "swin":
+        raise ValueError(f"Unsupported SSL prior kind: {kind}")
+    with output.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2)
     return output
+
+
+def read_prior_artifact(artifact: Path, kind: str) -> tuple[dict, Path]:
+    payload = json.loads(Path(artifact).read_text(encoding="utf-8"))
+    schema = payload.get("schema_version")
+    if schema == "phase3_prior_artifact_v1" and payload.get("kind", "swin") == "swin":
+        actual_kind = "swin"
+    elif schema == "phase3_prior_artifact_v2" and payload.get("kind") == "3dino":
+        actual_kind = "3dino"
+        source = payload.get("source", {})
+        if (source.get("repository") != DINO_REPOSITORY or source.get("code_commit") != DINO_COMMIT
+                or source.get("architecture") != "vit_large_3d" or not source.get("revision")):
+            raise ValueError("Unsupported 3DINO SSL artifact source")
+    else:
+        raise ValueError("Unsupported SSL artifact schema or kind")
+    if actual_kind != kind:
+        raise ValueError(f"SSL artifact kind mismatch: expected {kind}, got {actual_kind}")
+    weights = Path(payload["weights"])
+    if weights.stat().st_size != payload["bytes"]:
+        raise ValueError("SSL artifact byte count mismatch")
+    return payload, weights
 
 
 def initialize_prior(network, artifact: Path) -> LoadReport:
     """Explicit new-run initialization; network construction never reads SSL files."""
-    if network.prior is None:
-        raise ValueError("No Swin prior is configured")
-    payload = json.loads(Path(artifact).read_text(encoding="utf-8"))
-    if payload.get("schema_version") != "phase3_prior_artifact_v1":
-        raise ValueError("Unsupported SSL artifact schema")
-    weights = Path(payload["weights"])
-    if weights.stat().st_size != payload["bytes"]:
-        raise ValueError("SSL artifact byte count mismatch")
+    kind = network.config.prior_kind
+    if network.prior is None or network.config.prior_init != "ssl":
+        raise ValueError("Prior artifact is only valid for a new SSL training run")
+    payload, weights = read_prior_artifact(artifact, kind)
+    if kind == "3dino":
+        vit = network.prior.vit_model
+        mapped, report = _validate_dino_weights(vit, weights, payload["sha256"], payload["source"])
+        if report.to_dict() != payload.get("audit"):
+            raise ValueError("3DINO SSL artifact audit differs from verified weights")
+        vit.load_state_dict(mapped, strict=True)
+        return report
     return load_ssl_weights(network.prior, weights, expected_sha256=payload["sha256"])

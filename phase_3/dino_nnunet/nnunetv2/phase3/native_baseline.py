@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("Prepared record and plans differ")
     plans["continue_training"] = args.resume
     config = plans["phase3"]["config"]
+    if config["schema_version"] != "phase3_nnunet_experiment_v1":
+        raise ValueError("Use python -m nnunetv2.phase3.cli train for v2 plans")
     prior_enabled = bool(config["swin"]["enabled"])
     extras_enabled = bool(config["tubular"]["enabled"] or config["projection"]["enabled"])
     if args.mode == "plain":
@@ -95,10 +97,15 @@ def main(argv: list[str] | None = None) -> int:
         trainer.save_every = 1
     if args.resume:
         trainer.load_checkpoint(str(checkpoint))
-    elif prior_enabled:
-        from nnunetv2.phase3.prior_weights import initialize_prior
+    else:
         trainer.initialize()
-        initialize_prior(trainer.network, args.prior_artifact)
+        if prior_enabled:
+            from nnunetv2.phase3.prior_weights import initialize_prior
+            initialize_prior(trainer.network, args.prior_artifact)
+    # Use the same Unicode-safe FDK storage layer as the main trainer without
+    # modifying the stock optimization, augmentation or validation loop.
+    from .storage import FDKDatasetBlosc2
+    trainer.dataset_class = FDKDatasetBlosc2
     trainer.run_training()
     return 0
 

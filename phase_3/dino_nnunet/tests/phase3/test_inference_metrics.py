@@ -151,3 +151,83 @@ def test_experimental_prediction_provenance_rejects_tampering_and_external(tmp_p
     record["label_sha256"][case.case_id] = file_sha256(case.label)
     with pytest.raises(ValueError, match="grid"):
         validate_prediction_provenance(record, manifest, split, source_fold=0, split_name="test")
+
+
+def test_physical_skeleton_tolerance_hd95_and_missing_cases(tmp_path):
+    from nnunetv2.phase3.inference import Prediction
+
+    gt = np.zeros((11, 11, 11), dtype=np.uint8)
+    gt[1:10, 3, 3] = 1
+    pred = np.roll(gt, 1, axis=2)
+    path = tmp_path / "physical.nii.gz"
+    nii = nib.Nifti1Image(gt.transpose(2, 1, 0), np.diag([2., 1., .5, 1.]))
+    nii.header.set_xyzt_units("mm")
+    nib.save(nii, path)
+    _, meta = read_nifti(path)
+
+    def metrics(p, g, tol=2., case="a", group="g1"):
+        return compute_case_metrics(Prediction(p.astype(np.float32), p, meta, {}), g,
+                                    case_id=case, group_id=group, skeleton_tolerance_mm=tol)
+
+    a = metrics(pred, gt, 1.)
+    assert a.hd95_mm == pytest.approx(2.)
+    assert (a.skeleton_recall, a.skeleton_precision) == (0., 0.)
+    b = metrics(pred, gt)
+    assert (b.skeleton_recall, b.skeleton_precision) == (1., 1.)
+    extra = pred.copy()
+    extra[1:10, 8, 8] = 1
+    c = metrics(extra, gt, case="b")
+    assert (c.skeleton_recall, c.skeleton_precision) == (1., .5)
+    empty = np.zeros_like(gt)
+    missed = metrics(empty, gt, case="c", group="g2")
+    assert missed.empty_status == "empty_prediction" and missed.missed_detection
+    assert missed.skeleton_recall == 0. and missed.skeleton_precision is None and missed.hd95_mm is None
+    false_alarm = metrics(pred, empty)
+    assert false_alarm.empty_status == "empty_target"
+    assert false_alarm.skeleton_recall is None and false_alarm.skeleton_precision == 0.
+    no_object = metrics(empty, empty)
+    assert no_object.empty_status == "both_empty" and no_object.hd95_mm is None
+    result = aggregate_group_metrics([b, c, missed])
+    assert result["skeleton_tolerance_mm"] == 2.
+    assert result["mean"]["skeleton_recall"] == .5
+    assert result["valid_group_denominators"]["hd95_mm"] == 1
+    assert result["valid_case_denominators"]["hd95_mm"] == 2
+    assert result["missed_detections"] == 1
+    assert result["hd95_failure_cases"] == ["c"]
+    with pytest.raises(ValueError, match="tolerance"):
+        aggregate_group_metrics([a, c])
+
+
+def test_explicit_fp32_sliding_window_uses_fp32_gaussian_and_accumulator(tmp_path, monkeypatch):
+    from nnunetv2.inference import predict_from_raw_data as raw_prediction
+
+    torch.set_num_threads(2)
+    plans, config, stats = _setup(tmp_path)
+    data, meta = read_nifti(tmp_path / "input" / "case_0_0000.nii.gz")
+    data = np.tile(data, (2, 1, 1))  # multiple tiles along D
+    path = tmp_path / "multiple_tiles.nii.gz"
+    nii = nib.Nifti1Image(data.transpose(2, 1, 0), meta.affine, meta.header)
+    nib.save(nii, path)
+    data, meta = read_nifti(path)
+    model = ConstantLogits()
+    calls, merges = [], []
+    model.register_forward_hook(lambda _, args, output: calls.append(output.dtype))
+    native = raw_prediction.nnUNetPredictor.predict_sliding_window_return_logits
+    def capture(self, image):
+        output = native(self, image)
+        merges.append(output.dtype)
+        return output
+    monkeypatch.setattr(raw_prediction.nnUNetPredictor, "predict_sliding_window_return_logits", capture)
+    gaussian = raw_prediction.compute_gaussian
+    gaussians = []
+    def capture_gaussian(*args, **kwargs):
+        value = gaussian(*args, **kwargs)
+        gaussians.append(value.dtype)
+        return value
+    monkeypatch.setattr(raw_prediction, "compute_gaussian", capture_gaussian)
+    volume = VolumeCase("c", "g", data, None, meta)
+    prediction = predict_volume(model, volume, plans=plans, config=config, stats=stats,
+                                device="cpu", precision="fp32")
+    assert len(calls) > 1 and set(calls) == {torch.float32}
+    assert merges == gaussians == [torch.float32]
+    assert prediction.probability.dtype == np.float32

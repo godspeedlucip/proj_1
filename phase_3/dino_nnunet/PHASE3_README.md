@@ -1,5 +1,7 @@
 # Phase 3 nnU-Net migration
 
+For the standalone 3DINO fusion branch, see the [3DINO runbook](PHASE3_3DINO_RUNBOOK.md) for pinned optional dependencies, artifact audits, and paired experiments. The v1 Swin presets below remain valid.
+
 2026-11-14 数据整理后，早期 `compare_plain_vs_unetr` 与
 `gdl_full_fov_3epoch` 的数据缓存已删除；下文相关命令为历史记录。
 当前 Dataset603 的 raw、共用 prepared 缓存及结果集中位于

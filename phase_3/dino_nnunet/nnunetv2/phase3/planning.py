@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from math import prod
 from pathlib import Path
 import shutil
 
 import nibabel as nib
 import numpy as np
 
-from .config import Phase3Config, config_digest, resolve_config
+from .config import SCHEMA_V2, Phase3Config, config_digest, resolve_config
 from .data_conversion import PreparedFold, _file_identity, _link_or_copy
 from .provenance import file_sha256
 
@@ -48,6 +49,23 @@ def _source_geometry(prepared: PreparedFold) -> tuple[list[int], list[float], di
         "phase3_data_digest": prepared.data_digest,
     }
     return median_shape, median_spacing, fingerprint
+
+
+def quarter_skip_stage(arch_kwargs: dict) -> tuple[int, int]:
+    strides = arch_kwargs["strides"]
+    features = arch_kwargs["features_per_stage"]
+    if len(strides) != len(features) or any(
+        len(row) != 3 or any(type(edge) is not int or edge < 1 for edge in row)
+        for row in strides
+    ) or any(type(c) is not int or c < 1 for c in features):
+        raise ValueError("Invalid 3-D plans strides or features")
+    matches = [index for index in range(len(strides) - 1)
+               if tuple(prod(row[axis] for row in strides[:index + 1])
+                        for axis in range(3)) == (4, 4, 4)]
+    if len(matches) != 1:
+        raise ValueError("Phase 3 fusion requires a unique non-bottleneck stride-4 skip")
+    stage = matches[0]
+    return stage, features[stage]
 
 
 def make_phase3_plans(prepared: PreparedFold, config: Phase3Config) -> dict:
@@ -126,6 +144,9 @@ def make_phase3_plans(prepared: PreparedFold, config: Phase3Config) -> dict:
             "target_semantics": prepared.target_semantics,
         },
     }
+    if config.schema_version == SCHEMA_V2 and config.prior_kind != "none":
+        stage, channels = quarter_skip_stage(arch_kwargs)
+        plans["phase3"]["quarter_skip"] = {"stage": stage, "channels": channels}
     validate_phase3_plans(plans)
     return plans
 
@@ -160,6 +181,10 @@ def validate_phase3_plans(plans: dict) -> None:
         if arch["network_class_name"] != "dynamic_network_architectures.architectures.unet.PlainConvUNet":
             raise ValueError("Phase 3 requires PlainConvUNet")
         kwargs = arch["arch_kwargs"]
+        if cfg.schema_version == SCHEMA_V2 and cfg.prior_kind != "none":
+            stage, channels = quarter_skip_stage(kwargs)
+            if phase3.get("quarter_skip") != {"stage": stage, "channels": channels}:
+                raise ValueError("Inconsistent quarter skip in Phase 3 plans")
         if (kwargs["features_per_stage"] != list(cfg.cnn.channels)
                 or kwargs["strides"] != [[1, 1, 1]] + [[2, 2, 2]] * 4
                 or kwargs["n_conv_per_stage"] != [2] * 5

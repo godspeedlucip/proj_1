@@ -129,7 +129,7 @@ class Phase3TensorBoard:
                     self.writer.add_scalar(f"{prefix}/{metric}", float(value), event_step)
         for group, metrics in summary.get("groups", {}).items():
             for metric, value in metrics.items():
-                if value is not None and np.isfinite(value):
+                if isinstance(value, (int, float, np.number)) and np.isfinite(value):
                     self.writer.add_scalar(f"validation/group/{group}/{metric}", float(value), event_step)
 
         preview_dir = self.output_folder / "validation_previews" / f"epoch_{epoch:04d}"

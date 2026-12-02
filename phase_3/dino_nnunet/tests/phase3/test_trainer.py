@@ -171,3 +171,82 @@ def test_amp_overflow_retries_same_batch_before_counting_optimizer_step(tmp_path
     assert trainer.global_step == result["global_step"] == 1
     assert result["amp_overflow_retries"] == 1
     assert not torch.equal(first_weight, before)
+
+
+def test_dino_amp_retry_commits_one_bn_update():
+    from types import SimpleNamespace
+    from torch import nn
+    from nnunetv2.phase3.initialization import capture_rng_state, restore_rng_state
+
+    class PriorNetwork(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.prior = nn.Module()
+            self.prior.adapter = nn.Sequential(nn.Conv3d(1, 2, 1), nn.BatchNorm3d(2))
+            self.masks = []
+
+        def forward(self, x):
+            features = self.prior.adapter(x[:, 1:2])
+            mask = features.new_empty((x.shape[0], 1, 1, 1, 1)).bernoulli_(.8)
+            self.masks.append(mask.clone())
+            return features * mask / .8
+
+        def fusion_telemetry(self):
+            return {}
+
+    model = PriorNetwork()
+    reference = copy.deepcopy(model)
+    def trainer(network, scale):
+        def breakdown(out, target):
+            loss = (out - target).square().mean()
+            return SimpleNamespace(total=loss, segmentation=loss, dice=loss, bce=loss,
+                                   projection=loss.new_zeros(()), valid_rays=None, valid_sample_counts=[])
+        return SimpleNamespace(network=network, optimizer=torch.optim.SGD(network.parameters(), lr=.01),
+                               loss=SimpleNamespace(breakdown=breakdown), device=torch.device("cpu"),
+                               grad_scaler=torch.GradScaler("cpu", init_scale=scale),
+                               config=SimpleNamespace(prior_kind="3dino"), global_step=0,
+                               print_to_log_file=lambda *a, **kw: None, _phase3_tensorboard=None)
+
+    attempts = []
+    def overflow_once(grad):
+        attempts.append(1)
+        return torch.full_like(grad, float("inf")) if len(attempts) == 1 else grad
+    model.prior.adapter[0].weight.register_hook(overflow_once)
+    left, right = trainer(model, 1024.), trainer(reference, 512.)
+    batch = {"data": torch.rand(4, 2, 2, 3, 4), "target": torch.rand(4, 2, 2, 3, 4)}
+    rng = capture_rng_state()
+    result = nnUNetTrainerPhase3.train_step(left, batch)
+    after = capture_rng_state()
+    restore_rng_state(rng)
+    nnUNetTrainerPhase3.train_step(right, batch)
+    assert torch.equal(after["torch"], capture_rng_state()["torch"])
+    assert left.global_step == right.global_step == 1
+    assert result["amp_overflow_retries"] == 1
+    assert left.grad_scaler.get_scale() == right.grad_scaler.get_scale() == 512
+    assert model.prior.adapter[1].num_batches_tracked.item() == 1
+    for k, v in model.state_dict().items():
+        torch.testing.assert_close(v, reference.state_dict()[k])
+    assert all(torch.equal(mask, reference.masks[0]) for mask in model.masks)
+
+
+def test_v2_fresh_training_rng_ignores_process_startup_rng(monkeypatch):
+    import random
+    from types import SimpleNamespace
+    from nnunetv2.phase3.config import SCHEMA_V2
+    from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+    monkeypatch.setattr(nnUNetTrainer, "on_train_start", lambda self: None)
+    state = object.__new__(nnUNetTrainerPhase3)
+    state.config = SimpleNamespace(schema_version=SCHEMA_V2, prior_init="random", seed=1234)
+    state.was_initialized = True
+    state._pending_phase3_state = None
+    state._phase3_tensorboard = object()
+    masks = []
+    for ambient_seed in (13, 84):
+        random.seed(ambient_seed)
+        np.random.seed(ambient_seed)
+        torch.manual_seed(ambient_seed)
+        # Real startup is responsible for the RNG used by DropPath.
+        nnUNetTrainerPhase3.on_train_start(state)
+        masks.append((torch.empty(32).bernoulli_(.8), random.random(), np.random.random()))
+    assert torch.equal(masks[0][0], masks[1][0]) and masks[0][1:] == masks[1][1:]

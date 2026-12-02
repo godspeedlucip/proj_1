@@ -12,6 +12,8 @@ from typing import Any, Mapping
 
 
 SCHEMA_VERSION = "phase3_nnunet_experiment_v1"
+SCHEMA_V2 = "phase3_nnunet_experiment_v2"
+DINO_COMMIT = "85bd4435c1b2ada41cd34cd15cad17c4d3c88d89"
 UPSTREAM_COMMIT = "468cf803df9b267150ae2b6c0c59b8ac84f16227"
 
 DEFAULT_CONFIG = {
@@ -44,6 +46,19 @@ DEFAULT_CONFIG = {
     "inference": {"tile_step_size": 0.5, "use_gaussian": True,
                   "use_mirroring": False, "threshold": 0.5,
                   "postprocessing": False},
+}
+
+
+PRIOR_INPUTS = {"cnn": 0, "prior": 1, "cnn_view": "case_zscore",
+                "prior_view": "training_fold_percentiles"}
+PRIOR_SPECS = {
+    "none": {"feature": "none", "channels": 0, "adapter": "none",
+             "adapter_kwargs": {}, "sampling": "none", "code_revision": "none"},
+    "swin": {"feature": "stage1", "channels": 96, "adapter": "none",
+             "adapter_kwargs": {}, "sampling": "none", "code_revision": "monai-1.3.0"},
+    "3dino": {"feature": "f2", "channels": 1024, "adapter": "vit_adapter_3d_v1",
+              "adapter_kwargs": {"input_channels": 1}, "sampling": "whd_from_hdw_v1",
+              "code_revision": DINO_COMMIT},
 }
 
 
@@ -80,6 +95,18 @@ class Phase3Config:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._section, name)
+
+    @property
+    def prior_kind(self) -> str:
+        if self.schema_version == SCHEMA_V2:
+            return self.prior.kind
+        return "swin" if self.swin.enabled else "none"
+
+    @property
+    def prior_init(self) -> str:
+        if self.schema_version == SCHEMA_V2:
+            return self.prior.init
+        return self.swin.init if self.swin.enabled else "none"
 
     @property
     def deep_supervision_weights(self) -> tuple[float, ...]:
@@ -122,6 +149,8 @@ def _finite(value: Any, name: str, minimum: float | None = None, maximum: float 
 def resolve_config(raw: dict[str, Any]) -> Phase3Config:
     """Reject unknown fields and unsupported combinations before any I/O."""
     template = DEFAULT_CONFIG
+    if isinstance(raw, dict) and raw.get("schema_version") == SCHEMA_V2:
+        return _resolve_v2(raw)
     _same_keys(raw, template)
     data = deepcopy(raw)
     if data["schema_version"] != SCHEMA_VERSION or data["upstream"] != template["upstream"]:
@@ -196,6 +225,29 @@ def resolve_config(raw: dict[str, Any]) -> Phase3Config:
           or data["training"]["updates_per_epoch"] >= template["training"]["updates_per_epoch"]):
         raise ValueError("Smoke run requires a reduced training budget")
     return Phase3Config(_freeze(data))
+
+
+def _resolve_v2(raw: dict) -> Phase3Config:
+    prior = raw.get("prior")
+    kind = prior.get("kind") if isinstance(prior, dict) else None
+    if not isinstance(kind, str) or kind not in PRIOR_SPECS:
+        raise ValueError("Unsupported prior.kind")
+    mode = "none" if kind == "none" else "dino3dra_eq2"
+    expected = {key: value for key, value in DEFAULT_CONFIG.items() if key not in ("swin", "fusion")}
+    expected.update(prior=dict(PRIOR_SPECS[kind], kind=kind, init="none"),
+                    inputs=PRIOR_INPUTS, fusion={"mode": mode, "target_stride": 4 if kind != "none" else None})
+    _same_keys(raw, expected)
+    _fixed(raw, expected, "prior", tuple(PRIOR_SPECS[kind]))
+    _fixed(raw, expected, "inputs", tuple(PRIOR_INPUTS))
+    _fixed(raw, expected, "fusion", ("target_stride",))
+    valid_init = {"none": ("none",), "swin": ("ssl",), "3dino": ("ssl", "random")}
+    valid_mode = {"none": ("none",), "swin": ("dino3dra_eq2",), "3dino": ("dino3dra_eq2", "concat")}
+    if prior["init"] not in valid_init[kind] or raw["fusion"]["mode"] not in valid_mode[kind]:
+        raise ValueError("Incompatible prior initialization or fusion mode")
+    shared = {key: value for key, value in raw.items() if key not in ("prior", "inputs", "fusion")}
+    shared.update(schema_version=SCHEMA_VERSION, swin=DEFAULT_CONFIG["swin"], fusion=DEFAULT_CONFIG["fusion"])
+    resolve_config(shared)
+    return Phase3Config(_freeze(deepcopy(raw)))
 
 
 def config_digest(config: Phase3Config) -> str:

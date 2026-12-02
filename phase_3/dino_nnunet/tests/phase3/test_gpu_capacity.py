@@ -122,3 +122,32 @@ def test_formal_stp_amp_step_and_native_sliding_prediction(tmp_path):
         raise
     finally:
         REPORT.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+@pytest.mark.gpu
+def test_dino_official_amp_capacity_resume_and_prediction(tmp_path):
+    from .test_pipeline import run_dino_cli_smoke
+
+    if os.getenv("PHASE3_GPU_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("Set PHASE3_GPU_TESTS=1 on a CUDA system")
+    configured = os.getenv("PHASE3_3DINO_WEIGHTS")
+    if not configured:
+        pytest.skip("Set PHASE3_3DINO_WEIGHTS to the authorized official 3DINO file")
+    weights = Path(configured).resolve(strict=True)
+    edge = int(os.getenv("PHASE3_3DINO_PATCH", "192"))
+    batch_size = int(os.getenv("PHASE3_3DINO_BATCH", "2"))
+    directory = Path(os.getenv("PHASE3_3DINO_REPORT_DIR", str(REPORT.parent)))
+    directory.mkdir(parents=True, exist_ok=True)
+    free, total = torch.cuda.mem_get_info()
+    report = dict(device=torch.cuda.get_device_name(0), free_before_bytes=free, total_bytes=total,
+                  torch=torch.__version__, cuda=torch.version.cuda, patch_size=[edge]*3,
+                  batch_size=batch_size, amp="float16", status="running")
+    try:
+        report.update(run_dino_cli_smoke(tmp_path, device="cuda", weights=weights,
+                                         patch=(edge,)*3, batch_size=batch_size))
+        report["status"] = "passed"
+    except Exception as exc:
+        report.update(status="failed", error=str(exc))
+        raise
+    finally:
+        (directory / "dino_gpu_capacity.json").write_text(json.dumps(report, indent=2), encoding="utf8")

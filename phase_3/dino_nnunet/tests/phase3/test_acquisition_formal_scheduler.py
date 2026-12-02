@@ -1,3 +1,7 @@
+import pytest
+
+pytest.importorskip("fcntl", reason="Legacy acquisition scheduler requires POSIX file locks")
+
 import acquisition_formal_scheduler as scheduler
 
 

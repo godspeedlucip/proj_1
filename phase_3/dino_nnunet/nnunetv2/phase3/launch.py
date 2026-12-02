@@ -12,6 +12,7 @@ import tempfile
 
 from .config import Phase3Config, config_digest
 from .data_conversion import PreparedFold
+from .prior_weights import read_prior_artifact
 
 
 def model_folder(prepared: PreparedFold) -> Path:
@@ -40,9 +41,10 @@ def launch_training(prepared: PreparedFold, config: Phase3Config, *, seed: int,
             raise FileNotFoundError("Resume requires an existing latest or final checkpoint")
     elif output.exists():
         raise FileExistsError(f"Existing training result will not be overwritten: {output}")
-    if config.swin.enabled and config.swin.init == "ssl" and not resume:
+    if config.prior_init == "ssl" and not resume:
         if prior_artifact is None or not Path(prior_artifact).is_file():
             raise FileNotFoundError("New SSL training requires a prior artifact")
+        read_prior_artifact(prior_artifact, config.prior_kind)
     elif prior_artifact is not None:
         raise ValueError("Prior artifact is only valid for a new SSL training run")
     root = Path(__file__).resolve().parents[2]
