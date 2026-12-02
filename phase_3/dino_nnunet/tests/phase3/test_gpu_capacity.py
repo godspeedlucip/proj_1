@@ -151,3 +151,33 @@ def test_dino_official_amp_capacity_resume_and_prediction(tmp_path):
         raise
     finally:
         (directory / "dino_gpu_capacity.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+
+
+@pytest.mark.gpu
+def test_swin_control_cuda_reports_per_step_peak(monkeypatch):
+    from types import SimpleNamespace
+    from nnunetv2.training.nnUNetTrainer.phase3.nnUNetTrainerPhase3 import nnUNetTrainerPhase3
+
+    if os.getenv("PHASE3_GPU_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("Set PHASE3_GPU_TESTS=1 on a CUDA system")
+    observed = []
+    real_reset = torch.cuda.reset_peak_memory_stats
+    def reset(device):
+        real_reset(device)
+        observed.append(device.type)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+
+    net = torch.nn.Conv3d(2, 2, 1).cuda()
+    net.fusion_telemetry = lambda: {}
+    def loss(output, target):
+        value = (output.float() - target).square().mean()
+        return SimpleNamespace(total=value, segmentation=value, dice=value, bce=value,
+                               projection=value.new_zeros(()), valid_rays=None, valid_sample_counts=[])
+    trainer = SimpleNamespace(network=net, optimizer=torch.optim.SGD(net.parameters(), lr=.01),
+                              device=torch.device("cuda"), grad_scaler=None,
+                              config=SimpleNamespace(prior_kind="swin"),
+                              loss=SimpleNamespace(breakdown=loss), global_step=0,
+                              print_to_log_file=lambda *a, **kw: None, _phase3_tensorboard=None)
+    batch = {"data": torch.rand(1, 2, 3, 3, 3), "target": torch.zeros(1, 2, 3, 3, 3)}
+    result = nnUNetTrainerPhase3.train_step(trainer, batch)
+    assert result["global_step"] == 1 and observed == ["cuda"]

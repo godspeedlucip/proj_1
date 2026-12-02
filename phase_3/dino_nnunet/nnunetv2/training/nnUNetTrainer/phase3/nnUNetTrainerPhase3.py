@@ -224,6 +224,8 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
         data = batch["data"]
         if data.ndim != 5 or data.shape[1] != 2:
             raise ValueError("Training batch requires two aligned input views")
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
         data = data.to(self.device, non_blocking=True)
         target = batch["target"]
         target = ([part.to(self.device, non_blocking=True) for part in target]
@@ -239,8 +241,6 @@ class nnUNetTrainerPhase3(nnUNetTrainer):
                                  for buffer in (module.running_mean, module.running_var,
                                                 module.num_batches_tracked) if buffer is not None)
             retry_state = (capture_rng_state(), stats)
-            if self.device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(self.device)
         while True:
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", enabled=True) if self.device.type == "cuda" else nullcontext():
