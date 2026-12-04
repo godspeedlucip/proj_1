@@ -1,0 +1,135 @@
+{
+  "schema_version": "phase3_nnunet_experiment_v2",
+  "upstream": {
+    "version": "2.8.1",
+    "commit": "468cf803df9b267150ae2b6c0c59b8ac84f16227"
+  },
+  "run_kind": "formal",
+  "seed": 2026,
+  "cnn": {
+    "channels": [
+      32,
+      64,
+      128,
+      256,
+      320
+    ],
+    "patch_size": [
+      128,
+      128,
+      128
+    ],
+    "batch_size": 2,
+    "dimension": "3d_fullres",
+    "num_input_channels": 2,
+    "num_output_channels": 2,
+    "norm": "InstanceNorm3d"
+  },
+  "fusion": {
+    "mode": "dino3dra_eq2",
+    "target_stride": 4
+  },
+  "tubular": {
+    "enabled": false,
+    "dilations": [
+      1,
+      2,
+      3,
+      5
+    ]
+  },
+  "segmentation": {
+    "loss": "generalized_dice_bce",
+    "smooth": 1.0
+  },
+  "deep_supervision": {
+    "enabled": true,
+    "weights": [
+      0.5714285714285714,
+      0.2857142857142857,
+      0.14285714285714285,
+      0.0
+    ]
+  },
+  "projection": {
+    "enabled": true,
+    "weight": 0.1,
+    "angles": [
+      0.0,
+      30.0,
+      60.0
+    ],
+    "coordinate_frame": "canonical_patch",
+    "target_source": "label",
+    "operator_version": "label_parallel_v1",
+    "eps": 1e-06
+  },
+  "normalization": {
+    "spacing_mm": [
+      0.2,
+      0.2,
+      0.2
+    ],
+    "spacing_tolerance_mm": 0.0001,
+    "percentiles": [
+      0.5,
+      99.5
+    ],
+    "samples_per_group": 65536,
+    "stats_seed": 2026
+  },
+  "training": {
+    "max_optimizer_steps": 10000,
+    "updates_per_epoch": 250,
+    "optimizer": "SGD",
+    "learning_rate": 0.01,
+    "momentum": 0.99,
+    "weight_decay": 3e-05,
+    "nesterov": true,
+    "poly_power": 0.9,
+    "foreground_probability": 0.33,
+    "num_workers": 0,
+    "compile": false
+  },
+  "checkpoint": {
+    "selection": "validation_group_dice"
+  },
+  "inference": {
+    "tile_step_size": 0.5,
+    "use_gaussian": true,
+    "use_mirroring": false,
+    "threshold": 0.5,
+    "postprocessing": false
+  },
+  "inputs": {
+    "cnn": 0,
+    "prior": 1,
+    "cnn_view": "case_zscore",
+    "prior_view": "training_fold_percentiles"
+  },
+  "prior": {
+    "feature": "f2",
+    "channels": 1024,
+    "adapter": "vit_adapter_3d_v1",
+    "adapter_kwargs": {
+      "input_channels": 1
+    },
+    "sampling": "whd_from_hdw_v1",
+    "code_revision": "85bd4435c1b2ada41cd34cd15cad17c4d3c88d89",
+    "kind": "3dino",
+    "init": "ssl"
+  },
+  "glcp": {
+    "version": "glcp_v1",
+    "refine_channels": 8,
+    "endpoint_match_mm": 1.0,
+    "endpoint_margin_mm": 1.0,
+    "cluster_radius_mm": 1.6,
+    "window_side_mm": 3.2,
+    "initial_weight": 0.5,
+    "skeleton_weight": 0.25,
+    "discontinuity_weight": 0.25,
+    "consistency_weight": 0.5,
+    "local_refinement_weight": 0.25
+  }
+}
