@@ -1,4 +1,8 @@
-# Phase 2：Marker 引导的 nnU-Net E5-U
+# Phase 2 双点几何先验引导的残差 nnU-Net
+
+本分支的 [400_6 残差模型](nnUNet/marker_refine/README.md) 使用冻结的图像网络定位局部窗口，在前三个编码级融合标记点先验，联合修正支架分割和衰减积分。[网络实现](nnUNet/marker_refine/network.py) 和 [自适应对齐](nnUNet/marker_refine/adaptive.py) 共用模型权重。训练、推理和配对消融通过 [marker4006 入口](regression_unet/launch.py) 运行。数据、历史模型和训练权重保存在项目工作区。
+
+## 早期模型 E5-U
 
 本机 Dataset501 的每轮真实投影分割、断点续训和 TensorBoard 命令见 [真实数据监测说明](docs/real-epoch-monitoring.md)。
 

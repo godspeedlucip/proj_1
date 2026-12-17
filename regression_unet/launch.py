@@ -14,8 +14,12 @@ sys.path[:0] = [str(PROJECT_ROOT / "model_outputs/models/phase2_nnunet/deps"),
 
 
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "marker4006":
+        from marker_refine.cli import main as marker_main
+        marker_main(sys.argv[2:])
+        return
     if len(sys.argv) < 2 or sys.argv[1] not in ("train", "predict", "tensorboard", "test"):
-        raise SystemExit("usage: launch.py {train|predict|tensorboard|test} [arguments]")
+        raise SystemExit("usage: launch.py {train|predict|tensorboard|test|marker4006} [arguments]")
     command = sys.argv[1]
     if command == "train":
         from regression_unet.train import main as train_main
