@@ -1,3 +1,8 @@
 torch>=2.3
 nnunetv2==2.6.2
 dynamic-network-architectures==0.4.4
+numpy>=1.26
+tifffile>=2024.1
+imagecodecs>=2024.1
+matplotlib>=3.7
+pytest>=8

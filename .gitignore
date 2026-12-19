@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.pt
+*.pth
+*.npy
+*.npz
+*.tif
+*.tiff
+*.log
+*.pid
+/model_outputs/
+/test_results/
+/training_data/
+/archive/
