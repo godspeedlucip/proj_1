@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+*.pt
+*.pth
+*.log
+*.tif
+*.tiff
+*.npy
+*.npz
+.venv/

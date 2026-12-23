@@ -1,0 +1,5 @@
+# Run pip from the regression_unet_2 directory.
+./nnUNet
+dynamic-network-architectures==0.4.4
+torch>=2.3
+pytest>=8

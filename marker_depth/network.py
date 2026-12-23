@@ -1,9 +1,4 @@
-"""Full-frame stent segmentation guided by two marker coordinates.
-
-Requires torch >= 2.3, nnunetv2 == 2.6.2 and dynamic-network-architectures == 0.4.4.
-Input is a raw B x 1 x H x W projection and B x 2 x 2 zero-based (x, y) points.
-Use DepthNet.segment for the foreground mask and forward for path length in mm.
-"""
+"""nnU-Net v2 encoders and decoders with continuous path-length heads."""
 from typing import NamedTuple
 
 import torch
@@ -14,7 +9,10 @@ from nnunetv2.utilities.get_network_from_plans import get_network_from_plans
 from .prior import SpatialGate, geometry
 
 SCALE = 1.9034916162490845  # mm, Dataset505 training maximum, not a clip limit
-MASK_THRESHOLD_MM = 0.10
+ARMS = tuple("TABCDEFGHJ")
+NO_POINTS = frozenset("TAF")
+DOUBLE = frozenset("DEFGHJ")
+AUX = frozenset("CEFGHJ")
 WIDTHS = (24, 48, 96, 160, 192)
 
 
@@ -33,13 +31,14 @@ def architecture():
 
 
 class Stage(nn.Module):
-    def __init__(self, channels):
+    def __init__(self, channels, concat):
         super().__init__()
         arch = architecture()
         self.core = get_network_from_plans(
             arch["network_class_name"], arch["arch_kwargs"], arch["_kw_requires_import"],
-            channels, 1, deep_supervision=False)
-        self.gates = nn.ModuleList([SpatialGate(c) for c in WIDTHS[:3]])
+            channels + (6 if concat else 0), 1, deep_supervision=False)
+        self.concat = concat
+        self.gates = nn.ModuleList([] if concat else [SpatialGate(c) for c in WIDTHS[:3]])
         # Keep the upstream decoder, but expose its final feature map to the optional side head.
         decoder = self.core.decoder
         self.head = decoder.seg_layers[-1]
@@ -47,6 +46,8 @@ class Stage(nn.Module):
         decoder.seg_layers.requires_grad_(False)
 
     def forward(self, x, prior):
+        if self.concat:
+            x = torch.cat([x, prior], dim=1)
         skips = []
         for i, layer in enumerate(self.core.encoder.stages):
             x = layer(x)
@@ -64,49 +65,54 @@ class Predictions(NamedTuple):
 
 
 class DepthNet(nn.Module):
-    """Initial nnU-Net and signed residual nnU-Net with shared marker geometry."""
-
-    def __init__(self, seed=4101):
+    """forward returns only B x 1 x H x W nonnegative millimetres. No detector or ROI."""
+    def __init__(self, arm="E", seed=4101):
         super().__init__()
+        if arm not in ARMS:
+            raise ValueError(f"unknown arm {arm}")
+        self.arm = arm
+        # Independent streams preserve initialization across auxiliary-head ablations.
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
-            self.initial = Stage(2)
+            self.initial = Stage(2, arm == "G")
             torch.random.default_generator.manual_seed(seed + 10000)
-            self.refiner = Stage(3)
-            nn.init.zeros_(self.refiner.head.weight)
-            nn.init.zeros_(self.refiner.head.bias)
+            self.refiner = Stage(3, arm == "G") if arm in DOUBLE else None
+            if self.refiner is not None:
+                nn.init.zeros_(self.refiner.head.weight)
+                nn.init.zeros_(self.refiner.head.bias)
             torch.random.default_generator.manual_seed(seed + 20000)
-            self.aux = nn.Conv2d(WIDTHS[0], 1, 1)
+            self.aux = nn.Conv2d(WIDTHS[0], 1, 1) if arm in AUX else None
 
     def _run(self, image, points, auxiliary):
         if image.ndim != 4 or image.shape[1] != 1 or min(image.shape[-2:]) < 32:
             raise ValueError("expected B x 1 x H x W with H,W >= 32")
         x = image.float()
         b, _, h, w = x.shape
-        if points is None or points.shape != (b, 2, 2):
-            raise ValueError("expected two (x, y) markers per image, shape B x 2 x 2")
-        prior = geometry(points.to(x.device), h, w)
+        if self.arm in NO_POINTS or points is None:
+            prior = x.new_zeros((b, 6, h, w))
+        else:
+            if points.shape[0] != b:
+                raise ValueError("one marker pair per image required")
+            prior = geometry(points.to(x.device), h, w)
         std, mean = torch.std_mean(x, dim=(-2, -1), correction=0, keepdim=True)
         x = torch.cat([x, (x - mean) / std.clamp_min(1e-6)], dim=1)
-        # The native 1056 x 1056 frames require no padding.
+        # 1056 is divisible by 16. Only pad nonstandard test frames, never resize.
         pad = (0, -w % 16, 0, -h % 16)
         if any(pad):
             x, prior = [F.pad(t, pad, mode="replicate") for t in (x, prior)]
         initial, features = self.initial(x, prior)
-        aux = self.aux(features).float()[..., :h, :w] if auxiliary else None
+        aux = None
+        if auxiliary and self.aux is not None:
+            aux = self.aux(features).float()[..., :h, :w]
         del features
-        delta, _ = self.refiner(torch.cat([x, initial], dim=1), prior)
-        raw = initial + delta
+        raw = initial
+        if self.refiner is not None:
+            delta, _ = self.refiner(torch.cat([x, initial], dim=1), prior)
+            raw = delta if self.arm == "J" else initial + delta
         return Predictions(raw[..., :h, :w], initial[..., :h, :w], aux)
 
-    def training_outputs(self, image, points):
-        """Return normalized final and initial lengths and the auxiliary mask logits."""
+    def training_outputs(self, image, points=None):
         return self._run(image, points, True)
 
-    def forward(self, image, points):
-        """Return nonnegative path length in millimetres at the original resolution."""
+    def forward(self, image, points=None):
         return self._run(image, points, False).raw.clamp_min(0) * SCALE
-
-    def segment(self, image, points):
-        """Return a B x 1 x H x W boolean foreground mask including the markers."""
-        return self(image, points) >= MASK_THRESHOLD_MM
